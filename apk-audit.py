@@ -26,11 +26,12 @@ Environment variables:
   MOBSF_HOME      Path to MobSF installation directory (for auto-start)
 
 License: MIT
-Project: https://github.com/Karoliukas29/quick_apk_analysis
+Project: https://github.com/YOUR_USERNAME/apk-audit
 """
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -38,6 +39,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
@@ -113,7 +115,7 @@ SECRET_PATTERNS = [
         "AWS STS Session Token", "MSTG-STORAGE-14",
         "STS tokens are short-lived but signal AWS credentials are being hardcoded. Use IAM roles.",
         case_sensitive=True),
-    SecretPattern("google_api_key", r"AIzaSy[0-9A-Za-z_\-]{33}", "HIGH",
+    SecretPattern("google_api_key", r"AIzaSy[0-9A-Za-z_\-]{20,}", "HIGH",
         "Google / Firebase API Key", "MSTG-STORAGE-14",
         "Restrict the key in Google Cloud Console to specific APIs and the app's package + SHA-1.",
         case_sensitive=True),
@@ -197,6 +199,11 @@ SECRET_PATTERNS = [
         "HIGH", "Hardcoded Auth Token", "MSTG-AUTH-2",
         "Move to a runtime authentication flow. Never embed credentials in compiled code.",
         cwe="CWE-522"),
+    SecretPattern("generic_live_key",
+        r"[a-z][a-z0-9]{1,8}_(?:live|prod|production)_[A-Za-z0-9_\-]{20,}",
+        "HIGH", "Generic Live API Key", "MSTG-STORAGE-14",
+        "Rotate the key and move it server-side. Never embed live credentials in client code.",
+        case_sensitive=True),
 ]
 
 _PLACEHOLDER_RE = re.compile(
@@ -213,6 +220,99 @@ def _compile_secrets():
     return out
 
 COMPILED_SECRETS = _compile_secrets()
+
+
+# ── Entropy-based secret detection ───────────────────────────────────────────
+
+def _shannon_entropy(s):
+    if not s:
+        return 0.0
+    freq = Counter(s)
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in freq.values())
+
+_ENTROPY_SKIP = re.compile(
+    r'^[0-9a-f]{32,}'
+    r'|^[0-9A-F]{32,}'
+    r'|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-'
+    r'|^https?://'
+    r'|^\d+\.\d+\.\d+'
+    r'|^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){2,}'
+    r'|^[A-Za-z0-9+/]{60,}={0,2}$'
+    r'|^[A-Za-z0-9\-_]{60,}$'
+    r'|^(SSL|TLS)_'
+    r'|^Base_[Vv][0-9]+'
+    r'|_(Material3?|AppCompat|MaterialComponents'
+    r'|ThemeOverlay|Widget|TextAppearance|Animation'
+    r'|ShapeAppearance|BottomSheet|SideSheet'
+    r'|Toolbar|NavBar|M3_Comp|M3_Sys|_M3_)_',
+    re.IGNORECASE,
+)
+
+_SQL_KEYWORDS = re.compile(
+    r'\b(SELECT|INSERT|UPDATE|DELETE|CREATE|TABLE|FROM|WHERE|PRIMARY|FOREIGN'
+    r'|REFERENCES|CASCADE|IGNORE|INDEX|NOT NULL|LIMIT|ORDER BY|GROUP BY)\b',
+    re.IGNORECASE,
+)
+
+
+def _is_secret_shaped(s):
+    if ' ' in s:
+        return False
+    if s.endswith(('.java', '.kt', '.class')):
+        return False
+    if any(c in s for c in (',', '/', ';', '<', '>', '(', ')', '@', '=', '$')):
+        return False
+    alnum = sum(1 for c in s if c.isalnum() or c in '_-')
+    if alnum / len(s) < 0.90:
+        return False
+    if s.startswith('__') or '--' in s:
+        return False
+    n_sep = s.count('_') + s.count('-')
+    if n_sep == 0:
+        return False
+    if len(s) < 40 and n_sep < 2:
+        return False
+    has_upper = bool(re.search(r'[A-Z]', s))
+    has_lower = bool(re.search(r'[a-z]', s))
+    has_digit = bool(re.search(r'[0-9]', s))
+    return has_upper and has_lower and has_digit
+
+
+def _scan_entropy(strings_block, source_label, seen_global):
+    findings = []
+    for raw in strings_block.splitlines():
+        s = raw.lstrip('!"#$%&\'()*+,-./0123456789:;<=>?@').strip()
+        if len(s) < 24 or len(s) > 120:
+            continue
+        if _ENTROPY_SKIP.search(s):
+            continue
+        if _SQL_KEYWORDS.search(s):
+            continue
+        if not _is_secret_shaped(s):
+            continue
+        e = _shannon_entropy(s)
+        if e < 4.0:
+            continue
+        if any(pat.search(s) for _, pat in COMPILED_SECRETS):
+            continue
+        k = ("entropy_secret", s[:80])
+        if k in seen_global:
+            continue
+        seen_global.add(k)
+        findings.append(Finding(
+            title="High-Entropy String",
+            severity="MEDIUM",
+            category="secrets",
+            masvs="MSTG-STORAGE-14",
+            cwe="CWE-798",
+            description=f"High-entropy string (entropy={e:.2f} bits/char) — verify manually",
+            file=source_label,
+            value=s[:150],
+            context=s[:220],
+            remediation="Inspect the string manually. If it is a secret or API key, rotate it and move it server-side.",
+        ))
+    return findings
 
 
 # ── Crypto / WebView / storage patterns ──────────────────────────────────────
@@ -504,6 +604,8 @@ def scan_zip_secrets(zip_path):
                             if k not in seen_global:
                                 seen_global.add(k)
                                 findings.append(f)
+                        for f in _scan_entropy(strings, label, seen_global):
+                            findings.append(f)
                         stats["dex_files"] += 1
                     except Exception:
                         continue
@@ -853,7 +955,7 @@ def generate_report(result, output_dir):
         "",
         "---",
         "",
-        f"*Generated by [apk-audit](https://github.com/Karoliukas29/quick_apk_analysis) v{VERSION}*",
+        f"*Generated by [apk-audit](https://github.com/YOUR_USERNAME/apk-audit) v{VERSION}*",
     ]
 
     report_path = out / "report.md"
